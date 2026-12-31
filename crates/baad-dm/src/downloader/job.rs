@@ -7,6 +7,7 @@ use fastcat::fconcat;
 use reqwest_middleware::reqwest::Url;
 use tokio::fs;
 use tokio::time::sleep;
+use tracing::debug;
 
 use crate::download::{Download, FetchOutcome};
 use crate::downloader::config::DownloaderConfig;
@@ -15,7 +16,7 @@ use crate::error::Error;
 use crate::execution::{Cancellation, ProgressTracker, SharedExecution};
 use crate::output::{self, OutputJob};
 use crate::transfer::TransferContext;
-use crate::zip::{LOCAL_HEADER_MIN_SIZE, ZipLimits, ZipSource};
+use crate::zip::{LOCAL_HEADER_MIN_SIZE, ZipFileInfo, ZipLimits, ZipSource};
 
 const RETRY_BASE_DELAY_MS: u64 = 250;
 
@@ -48,7 +49,7 @@ impl DownloadJob<'_, '_> {
                 job.expected_size.get_or_insert(entry.size);
                 job.expected_hash.get_or_insert_with(|| entry.crc.to_string());
             } else {
-                self.set_zip_metadata(&mut job).await?;
+                self.indexed_member(&mut job).await?;
             }
         }
 
@@ -88,38 +89,58 @@ impl DownloadJob<'_, '_> {
         pipeline::fetch_source(&self.download.source, &transfer, job).await
     }
 
-    async fn set_zip_metadata(&self, job: &mut OutputJob) -> Result<(), Error> {
+    async fn indexed_member(
+        &self,
+        job: &mut OutputJob
+    ) -> Result<(ZipSource<'_>, ZipFileInfo), Error> {
         let target = self.download.target_file.as_ref().ok_or(Error::MissingZipTarget)?;
         let url = self.download.url().ok_or(Error::MissingZipUrl)?;
-        let index = self.shared.zip_cache.get_index(self.zip_source(url)).await?;
+        let mut source = self.zip_source(url);
+        let index = self.shared.zip_cache.get_index(source).await?;
         let info = index.get(target).ok_or_else(|| {
             Error::Archive(fconcat!("File '", target, "' not found in ZIP").into())
         })?;
-        job.expected_size.get_or_insert(info.uncompressed_size);
 
-        if job.expected_hash.is_none() {
+        source.total_size = Some(index.total_size);
+        job.expected_size = Some(self.download.size.unwrap_or(info.uncompressed_size));
+
+        if self.download.hash.is_none() {
             job.expected_hash = index.crc(target).map(|crc| crc.to_string());
         }
 
-        Ok(())
+        Ok((source, *info))
     }
 
-    async fn extract_zip(&self, job: OutputJob) -> Result<FetchOutcome, Error> {
-        let target = self.download.target_file.as_ref().ok_or(Error::MissingZipTarget)?;
-        let url = self.download.url().ok_or(Error::MissingZipUrl)?;
-        let data = self.fetch_zip_member(url, target).await?;
+    async fn extract_zip(&self, mut job: OutputJob) -> Result<FetchOutcome, Error> {
+        let data = self.fetch_zip_member(&mut job).await?;
         let size = job.finish_bytes(self.shared, data).await?;
 
         Ok(FetchOutcome::success(size, false))
     }
 
-    async fn fetch_zip_member(&self, url: &Url, target: &str) -> Result<Bytes, Error> {
+    async fn fetch_zip_member(&self, job: &mut OutputJob) -> Result<Bytes, Error> {
+        if let Some(entry) = self.download.zip_entry {
+            self.cancellation.check()?;
+
+            let target = self.download.target_file.as_ref().ok_or(Error::MissingZipTarget)?;
+            let url = self.download.url().ok_or(Error::MissingZipUrl)?;
+            let source = self.zip_source(url);
+            let total =
+                entry.compressed_size.saturating_add((LOCAL_HEADER_MIN_SIZE + target.len()) as u64);
+            let progress = self.zip_progress(total);
+
+            match source.extract_catalog_member(entry, target, &progress).await {
+                Ok(data) => return Ok(data),
+                Err(error) => debug!(%target, %error, "Falling back to ZIP index")
+            }
+        }
+
         let mut last_error = None;
 
         for attempt in 0..=self.config.retries {
             self.cancellation.check()?;
 
-            match self.try_zip_member(url, target).await {
+            match self.try_indexed_member(job).await {
                 Ok(data) => return Ok(data),
                 Err(error) => last_error = Some(error)
             }
@@ -134,32 +155,18 @@ impl DownloadJob<'_, '_> {
         Err(last_error.unwrap_or(Error::TransferNotStarted))
     }
 
-    async fn try_zip_member(&self, url: &Url, target: &str) -> Result<Bytes, Error> {
-        let mut source = self.zip_source(url);
-        if let Some(entry) = self.download.zip_entry {
-            let total = entry
-                .compressed_size
-                .saturating_add((LOCAL_HEADER_MIN_SIZE + target.len()) as u64);
-            let progress = self.zip_progress(total);
-            if let Ok(data) = source.extract_catalog_member(entry, target, &progress).await {
-                return Ok(data);
-            }
-        }
-
-        let index = self.shared.zip_cache.get_index(source).await?;
-        source.total_size = Some(index.total_size);
-        let info = index.get(target).ok_or_else(|| {
-            Error::Archive(fconcat!("File '", target, "' not found in ZIP").into())
-        })?;
-
+    async fn try_indexed_member(&self, job: &mut OutputJob) -> Result<Bytes, Error> {
+        let (source, info) = self.indexed_member(job).await?;
         let progress = self.zip_progress(info.compressed_size);
-        source.extract_member(info, Some(&progress)).await
+
+        source.extract_member(&info, Some(&progress)).await
     }
 
     fn zip_source<'a>(&'a self, url: &'a Url) -> ZipSource<'a> {
         let mut source = ZipSource::new(&self.shared.client, url, Some(&self.shared.requests))
             .with_blocking_limiter(&self.shared.blocking);
         source.limits = self.zip_limits;
+
         source
     }
 
@@ -171,6 +178,7 @@ impl DownloadJob<'_, '_> {
             Arc::clone(&self.config.observer)
         );
         progress.complete_position(0, 0);
+
         progress
     }
 }

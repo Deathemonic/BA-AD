@@ -1,5 +1,6 @@
 pub const EOCD_SIGNATURE: &[u8; 4] = b"\x50\x4b\x05\x06";
 pub const CENTRAL_DIR_SIGNATURE: &[u8; 4] = b"\x50\x4b\x01\x02";
+pub const LOCAL_HEADER_SIGNATURE: &[u8; 4] = b"\x50\x4b\x03\x04";
 
 pub const COMPRESSION_STORED: u16 = 0;
 pub const COMPRESSION_DEFLATE: u16 = 8;
@@ -15,4 +16,14 @@ pub struct ZipFileInfo {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub local_header_offset: u64
+}
+
+#[inline]
+pub const fn read_u16_le(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([data[offset], data[offset + 1]])
+}
+
+#[inline]
+pub const fn read_u32_le(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
 }
