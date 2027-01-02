@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::sync::{Arc, LazyLock};
 
+use baad_shared::BundleZipEntry;
 use better_default::Default;
 use bytes::Bytes;
 use flate2::read::DeflateDecoder;
@@ -18,8 +19,23 @@ use crate::zip::types::{
     COMPRESSION_DEFLATE,
     COMPRESSION_STORED,
     LOCAL_HEADER_MIN_SIZE,
-    ZipFileInfo
+    LOCAL_HEADER_SIGNATURE,
+    ZipFileInfo,
+    read_u16_le,
+    read_u32_le
 };
+
+const FLAGS_OFFSET: usize = 6;
+const COMPRESSION_METHOD_OFFSET: usize = 8;
+const CRC_OFFSET: usize = 14;
+const COMPRESSED_SIZE_OFFSET: usize = 18;
+const UNCOMPRESSED_SIZE_OFFSET: usize = 22;
+const FILENAME_LENGTH_OFFSET: usize = 26;
+const EXTRA_LENGTH_OFFSET: usize = 28;
+
+const DEFLATE_OPTIONS: u16 = 0b11 << 1;
+const UTF8_FILENAME: u16 = 1 << 11;
+const ALLOWED_FLAGS: u16 = DEFLATE_OPTIONS | UTF8_FILENAME;
 
 const DEFAULT_MAX_RANGE: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_MEMBER: u64 = 512 * 1024 * 1024;
@@ -89,12 +105,12 @@ impl<'a> ZipSource<'a> {
             .ok_or(Error::ZipMemberOutOfBounds)?;
         let header = self.fetch_range(info.local_header_offset, header_end, None).await?;
 
-        if header.len() < LOCAL_HEADER_MIN_SIZE || &header[..4] != b"PK\x03\x04" {
+        if header.len() < LOCAL_HEADER_MIN_SIZE || !header.starts_with(LOCAL_HEADER_SIGNATURE) {
             return Err(Error::InvalidZipLocalHeader);
         }
 
-        let filename_len = u16::from_le_bytes([header[26], header[27]]) as u64;
-        let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
+        let filename_len = u64::from(read_u16_le(&header, FILENAME_LENGTH_OFFSET));
+        let extra_len = u64::from(read_u16_le(&header, EXTRA_LENGTH_OFFSET));
         let data_start = header_end
             .checked_add(1)
             .and_then(|start| start.checked_add(filename_len))
@@ -112,14 +128,49 @@ impl<'a> ZipSource<'a> {
         } else {
             self.fetch_range(data_start, data_end - 1, progress).await?
         };
-        let info = info.clone();
 
-        task::spawn_blocking(move || {
-            let _permit = permit;
+        Self::decompress_member(compressed, *info, permit).await
+    }
 
-            Self::decompress(compressed, &info)
-        })
-        .await?
+    pub async fn extract_catalog_member(
+        &self,
+        entry: BundleZipEntry,
+        target: &str,
+        progress: &ProgressTracker
+    ) -> Result<Bytes, Error> {
+        if entry.size > self.limits.max_member {
+            return Err(Error::ZipMemberTooLarge);
+        }
+
+        let data_start = LOCAL_HEADER_MIN_SIZE + target.len();
+        let end = entry
+            .offset
+            .checked_add(data_start as u64 - 1)
+            .and_then(|end| end.checked_add(entry.compressed_size))
+            .ok_or(Error::ZipMemberOutOfBounds)?;
+        let permit = self.acquire_blocking_permit().await?;
+        let data = self.fetch_range(entry.offset, end, Some(progress)).await?;
+
+        if !data.starts_with(LOCAL_HEADER_SIGNATURE)
+            || read_u16_le(&data, FLAGS_OFFSET) & !ALLOWED_FLAGS != 0
+            || read_u16_le(&data, EXTRA_LENGTH_OFFSET) != 0
+            || usize::from(read_u16_le(&data, FILENAME_LENGTH_OFFSET)) != target.len()
+            || read_u32_le(&data, CRC_OFFSET) != entry.crc
+            || u64::from(read_u32_le(&data, COMPRESSED_SIZE_OFFSET)) != entry.compressed_size
+            || u64::from(read_u32_le(&data, UNCOMPRESSED_SIZE_OFFSET)) != entry.size
+            || &data[LOCAL_HEADER_MIN_SIZE..data_start] != target.as_bytes()
+        {
+            return Err(Error::InvalidZipLocalHeader);
+        }
+
+        let info = ZipFileInfo {
+            compression_method: read_u16_le(&data, COMPRESSION_METHOD_OFFSET),
+            compressed_size: entry.compressed_size,
+            uncompressed_size: entry.size,
+            local_header_offset: entry.offset
+        };
+
+        Self::decompress_member(data.slice(data_start..), info, permit).await
     }
 
     pub async fn acquire_permit(&self) -> Result<Option<SemaphorePermit<'_>>, Error> {
@@ -184,7 +235,20 @@ impl<'a> ZipSource<'a> {
         Ok(Bytes::from(bytes))
     }
 
-    fn decompress(data: Bytes, info: &ZipFileInfo) -> Result<Bytes, Error> {
+    async fn decompress_member(
+        data: Bytes,
+        info: ZipFileInfo,
+        permit: OwnedSemaphorePermit
+    ) -> Result<Bytes, Error> {
+        task::spawn_blocking(move || {
+            let _permit = permit;
+
+            Self::decompress(data, info)
+        })
+        .await?
+    }
+
+    fn decompress(data: Bytes, info: ZipFileInfo) -> Result<Bytes, Error> {
         let output = match info.compression_method {
             COMPRESSION_STORED => data,
             COMPRESSION_DEFLATE => {

@@ -13,7 +13,9 @@ use crate::zip::types::{
     EOCD_MIN_SIZE,
     EOCD_SEARCH_SIZE,
     EOCD_SIGNATURE,
-    ZipFileInfo
+    ZipFileInfo,
+    read_u16_le,
+    read_u32_le
 };
 
 #[derive(Debug)]
@@ -130,8 +132,10 @@ impl<'a> ZipExtractor<'a> {
 
         let data = self.source.fetch_range(start, self.zip_size - 1, None).await?;
 
-        let offset =
-            data.windows(4).rposition(|w| w == EOCD_SIGNATURE).ok_or(Error::InvalidZipEocd)?;
+        let offset = data
+            .array_windows()
+            .rposition(|window| window == EOCD_SIGNATURE)
+            .ok_or(Error::InvalidZipEocd)?;
 
         let eocd = &data[offset..];
         if eocd.len() < EOCD_MIN_SIZE {
@@ -189,14 +193,4 @@ impl<'a> ZipExtractor<'a> {
 
         Ok(entries)
     }
-}
-
-#[inline]
-const fn read_u16_le(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([data[offset], data[offset + 1]])
-}
-
-#[inline]
-const fn read_u32_le(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
 }
